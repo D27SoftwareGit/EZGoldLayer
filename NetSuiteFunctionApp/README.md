@@ -179,4 +179,4 @@ Updates the latest Manifest row for that entity (and runId when present) by repl
 
 ## Deploy note
 
-Repo source of truth: `C:\EZGoldLayer\NetSuiteFunctionApp`. Phillip may also deploy from `c:\VSCode\NetSuiteFunctionApp` — copy `function_app.py` there before publish.
+Repo source of truth: `C:\NSSilverLayer\NetSuiteFunctionApp`. Same path on Secure VM when replicated. GitHub remote remains `D27SoftwareGit/EZGoldLayer` until renamed.
