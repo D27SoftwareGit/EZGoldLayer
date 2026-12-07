@@ -1,0 +1,36 @@
+---
+description: Legacy EZ + Silver NetSuite mapping rules for Gold
+alwaysApply: true
+---
+
+# NSSilverLayer
+
+Goal: copy **legacy report semantics** (`EZCache.app_reports_*`) onto **new Silver** (`NetSuite.silver`) for Gold.
+
+## Connection
+
+- Instance: `ALIENDMAC\SQL2025` (Windows, `sqlcmd -E -C`)
+- `EZCache` = legacy cache + report procs; `EZReport` = legacy app/snapshots; `NetSuite` = EDW extract, schema `silver`
+- Use `scripts/Query-EzSql.ps1`. No passwords in git.
+- `transaction` is a T-SQL reserved word. Always bracket it: `[transaction]`, `silver.[transaction]`. Never `FROM transaction` or `silver.transaction`.
+- NetSuite Connect ODBC is the exception: use unbracketed `transaction`. Do not send `[transaction]` to OpenAccess.
+
+## Safety
+
+- All three databases are **read-only** unless Phillip explicitly asks to write.
+- Never DROP/TRUNCATE/UPDATE/ALTER source objects.
+- Do not run snapshot jobs or NetSuite `OPENQUERY` unless asked.
+
+## Source roles
+
+- Gold **data** comes from `NetSuite.silver`, not EZCache payload tables.
+- Gold **logic** comes from `EZCache.dbo.app_reports_*`.
+- `*_sync_audit` and `sync_audit` manage the **legacy** SuiteAnalytics sync. `<table>_sync_audit` tracks `EZCache.dbo.<table>` (`id` + lastmodified), not Silver. Do not treat audit tables as report sources.
+- Local row counts are **0**. Document grain; do not claim numeric parity.
+
+## Mapping work
+
+- Start from `docs/gold-reports.md`.
+- Trace: proc → EZCache payload tables → matching `silver` table (case-insensitive name).
+- Silver currently lacks several legacy entities (notably `transactionline`). Call that out; do not invent a substitute.
+- Touch only files named for the current mapping task.
