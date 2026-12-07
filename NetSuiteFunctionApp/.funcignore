@@ -1,0 +1,12 @@
+
+__blobstorage__/
+__queuestorage__/
+__tablestorage__/
+.azurite/
+local.settings.json
+.venv/
+__pycache__/
+*.pyc
+.git/
+.gitignore
+.vscode/
