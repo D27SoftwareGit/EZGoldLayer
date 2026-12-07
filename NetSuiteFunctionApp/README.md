@@ -32,7 +32,7 @@ Apply `scripts/alter-landing-sourcedata-sql-landing.sql` on the Azure SQL databa
 |--------|-------|
 | `SourceDataJSONSK` | Identity PK |
 | `SourceSystemID` | From ADF |
-| `TableObjectsSK` | From ADF |
+| `TableObjectsSK` | From ADF (`bigint`) |
 | `Entity` | NS entity / table |
 | `RunId` | Pipeline run id |
 | `PageNumber` | Page index |
@@ -42,29 +42,56 @@ Apply `scripts/alter-landing-sourcedata-sql-landing.sql` on the Azure SQL databa
 | `PipelineRunLogSK` | From ADF |
 | `PipelineCreatedDate` | UTC insert time |
 
-### `landing.SourceDataManifest`
+### `landing.SourceDataManifest` (slim)
 
 | Column | Notes |
 |--------|-------|
 | `SourceDataManifestSK` | Identity PK |
 | `SourceSystemID` | From ADF |
-| `TableObjectsSK` | From ADF |
-| `Entity` | NS entity |
-| `RunId` | Run id (unique with system + table) |
-| `LoadDate` | ADF `loaded` |
-| `ExportMode` | ADF `load_type` |
-| `StartedAtUtc` / `CompletedAtUtc` | Run window |
-| `PageCount` / `RecordCount` | Totals |
-| `PartsJson` | JSON array of parts (+ optional prior `load_array`) |
-| `Status` | e.g. `complete` |
-| `LastSuccessfulWatermarkUtc` | Former control watermark |
-| `LastSuccessfulLoadDate` | Former control watermark |
-| `LastSuccessfulRunId` | Former control watermark |
-| `LastSuccessfulRecordCount` | Former control watermark |
-| `UpdatedAtUtc` | Last manifest/watermark update |
+| `TableObjectsSK` | From ADF (`bigint`) |
+| `JSONManifest` | Full manifest + watermark JSON (`varchar(max)`) |
 | `PipelineRunLogSK` | From ADF |
 | `PipelineCreatedDate` | UTC |
 | `PipelineManifestLoaded` | Downstream flag (default 0) |
+
+No Entity/RunId/watermark columns on the table — those live inside `JSONManifest`.
+
+### Sample `JSONManifest` shape (`data-manifest`)
+
+```json
+{
+  "source": "netsuite",
+  "exportMode": "incremental",
+  "entity": "transaction",
+  "runId": "adf-run-guid",
+  "loadDate": "2026-03-07",
+  "startedAtUtc": "2026-03-07T12:00:00Z",
+  "completedAtUtc": "2026-03-07T12:05:00Z",
+  "status": "complete",
+  "pageCount": 2,
+  "recordCount": 1500,
+  "parts": ["part-00001", "part-00002"],
+  "lastSuccessfulWatermarkUtc": "2026-03-07T12:00:00Z",
+  "lastSuccessfulLoadDate": "2026-03-07",
+  "lastSuccessfulRunId": "adf-run-guid",
+  "lastSuccessfulRecordCount": 1500,
+  "updatedAtUtc": "2026-03-07T12:05:00Z"
+}
+```
+
+### Manifest INSERT
+
+```sql
+INSERT INTO landing.SourceDataManifest (
+    SourceSystemID,
+    TableObjectsSK,
+    JSONManifest,
+    PipelineRunLogSK,
+    PipelineCreatedDate,
+    PipelineManifestLoaded
+)
+VALUES (?, ?, ?, ?, SYSUTCDATETIME(), 0);
+```
 
 ## Sample ADF request bodies
 
@@ -111,7 +138,7 @@ Persists `part_doc` into `landing.SourceDataJSON.JSONDataObject`.
 }
 ```
 
-Upserts `landing.SourceDataManifest` including watermark fields.
+INSERTs one slim Manifest row; tracking + watermark fields are inside `JSONManifest`.
 
 ### `POST /api/netsuite/overwrite-manifest`
 
@@ -119,6 +146,7 @@ Upserts `landing.SourceDataManifest` including watermark fields.
 {
   "entity": "transaction",
   "payload": {
+    "entity": "transaction",
     "lastSuccessfulWatermarkUtc": "2026-03-07T12:00:00Z",
     "lastSuccessfulLoadDate": "2026-03-07",
     "lastSuccessfulRunId": "adf-run-guid",
@@ -135,16 +163,20 @@ Upserts `landing.SourceDataManifest` including watermark fields.
 }
 ```
 
-Legacy key `blob` is still accepted as an alias for `payload`.
+Updates the latest Manifest row for that entity (and runId when present) by replacing `JSONManifest`; INSERTs if none found. Legacy key `blob` is accepted as an alias for `payload`.
 
 ## Verify
 
 1. Deploy Function App; grant MI `Key Vault Secrets User` and Azure SQL Entra user / db role for `landing` write.
-2. Run DDL script on the target database.
-3. Call `data-pull-page` with the sample body; confirm a row in `landing.SourceDataJSON` with `JSONDataObject` containing `records`.
-4. Call `data-manifest`; confirm `landing.SourceDataManifest` row with watermark columns populated.
+2. Run DDL script on the target database (slim Manifest).
+3. Call `data-pull-page`; confirm `SourceDataJSON` row with `part_doc` in `JSONDataObject`.
+4. Call `data-manifest`; confirm `SourceDataManifest` row with tracking/watermark keys inside `JSONManifest`.
 5. Confirm no writes to bronze/control blob containers for these routes.
 
 ## Note on downstream OPENJSON
 
-`scripts/load-childlines-from-sourcedatajson.sql` currently treats `JSONDataObject` as a root JSON **array**. With SQL landing, the payload is the full `part_doc` object — child extractors should use `OPENJSON(JSONDataObject, '$.records')` (or a dedicated child-array contract) in a follow-up change.
+`scripts/load-childlines-from-sourcedatajson.sql` currently treats `JSONDataObject` as a root JSON **array**. With SQL landing, the payload is the full `part_doc` object — child extractors should use `OPENJSON(JSONDataObject, '$.records')` in a follow-up change.
+
+## Deploy note
+
+Repo source of truth: `C:\EZGoldLayer\NetSuiteFunctionApp`. Phillip may also deploy from `c:\VSCode\NetSuiteFunctionApp` — copy `function_app.py` there before publish.

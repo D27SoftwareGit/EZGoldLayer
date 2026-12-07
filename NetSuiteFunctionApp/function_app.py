@@ -204,9 +204,8 @@ def insert_source_data_json(
         return int(row[0])
 
 
-def upsert_source_data_manifest(
+def build_manifest_document(
     *,
-    ctx: dict,
     entity: str,
     run_id: str,
     load_date: str,
@@ -217,108 +216,63 @@ def upsert_source_data_manifest(
     record_count: int,
     parts: list,
     status: str = "complete",
-) -> int:
-    parts_json = to_json_text(parts)
+) -> dict:
+    """
+    Manifest + former control-watermark fields as one JSON document
+    stored in landing.SourceDataManifest.JSONManifest.
+    """
     started_utc = as_utc_datetime(started_at)
     completed_utc = as_utc_datetime(completed_at)
     updated_utc = get_current_timezone()
 
+    return {
+        "source": "netsuite",
+        "exportMode": export_mode,
+        "entity": entity,
+        "runId": run_id,
+        "loadDate": load_date,
+        "startedAtUtc": parse_time_date(started_utc) if started_utc else None,
+        "completedAtUtc": parse_time_date(completed_utc) if completed_utc else None,
+        "status": status,
+        "pageCount": int(page_count),
+        "recordCount": int(record_count),
+        "parts": parts,
+        # Former control watermark.json fields
+        "lastSuccessfulWatermarkUtc": parse_time_date(started_utc) if started_utc else None,
+        "lastSuccessfulLoadDate": load_date,
+        "lastSuccessfulRunId": run_id,
+        "lastSuccessfulRecordCount": int(record_count),
+        "updatedAtUtc": parse_time_date(updated_utc),
+    }
+
+
+def insert_source_data_manifest(
+    *,
+    ctx: dict,
+    manifest_doc: dict,
+) -> int:
     sql = """
-        MERGE landing.SourceDataManifest AS target
-        USING (SELECT ? AS SourceSystemID, ? AS TableObjectsSK, ? AS RunId) AS source
-            ON target.SourceSystemID = source.SourceSystemID
-           AND target.TableObjectsSK = source.TableObjectsSK
-           AND target.RunId = source.RunId
-        WHEN MATCHED THEN UPDATE SET
-            Entity = ?,
-            LoadDate = ?,
-            ExportMode = ?,
-            StartedAtUtc = ?,
-            CompletedAtUtc = ?,
-            PageCount = ?,
-            RecordCount = ?,
-            PartsJson = ?,
-            Status = ?,
-            LastSuccessfulWatermarkUtc = ?,
-            LastSuccessfulLoadDate = ?,
-            LastSuccessfulRunId = ?,
-            LastSuccessfulRecordCount = ?,
-            UpdatedAtUtc = ?,
-            PipelineRunLogSK = ?,
-            PipelineCreatedDate = SYSUTCDATETIME()
-        WHEN NOT MATCHED THEN INSERT (
+        INSERT INTO landing.SourceDataManifest (
             SourceSystemID,
             TableObjectsSK,
-            Entity,
-            RunId,
-            LoadDate,
-            ExportMode,
-            StartedAtUtc,
-            CompletedAtUtc,
-            PageCount,
-            RecordCount,
-            PartsJson,
-            Status,
-            LastSuccessfulWatermarkUtc,
-            LastSuccessfulLoadDate,
-            LastSuccessfulRunId,
-            LastSuccessfulRecordCount,
-            UpdatedAtUtc,
+            JSONManifest,
             PipelineRunLogSK,
             PipelineCreatedDate,
             PipelineManifestLoaded
         )
-        VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSUTCDATETIME(), 0
-        )
-        OUTPUT INSERTED.SourceDataManifestSK;
+        OUTPUT INSERTED.SourceDataManifestSK
+        VALUES (?, ?, ?, ?, SYSUTCDATETIME(), 0);
     """
-
-    params = [
-        # USING
-        int(ctx["SourceSystemID"]),
-        int(ctx["TableObjectsSK"]),
-        run_id,
-        # UPDATE
-        entity,
-        load_date,
-        export_mode,
-        started_utc.replace(tzinfo=None) if started_utc else None,
-        completed_utc.replace(tzinfo=None) if completed_utc else None,
-        int(page_count),
-        int(record_count),
-        parts_json,
-        status,
-        started_utc.replace(tzinfo=None) if started_utc else None,
-        load_date,
-        run_id,
-        int(record_count),
-        updated_utc.replace(tzinfo=None),
-        int(ctx["PipelineRunLogSK"]),
-        # INSERT
-        int(ctx["SourceSystemID"]),
-        int(ctx["TableObjectsSK"]),
-        entity,
-        run_id,
-        load_date,
-        export_mode,
-        started_utc.replace(tzinfo=None) if started_utc else None,
-        completed_utc.replace(tzinfo=None) if completed_utc else None,
-        int(page_count),
-        int(record_count),
-        parts_json,
-        status,
-        started_utc.replace(tzinfo=None) if started_utc else None,
-        load_date,
-        run_id,
-        int(record_count),
-        updated_utc.replace(tzinfo=None),
-        int(ctx["PipelineRunLogSK"]),
-    ]
 
     with get_sql_connection(ctx["SQL_SERVER"], ctx["SQL_DATABASE"]) as conn:
         cursor = conn.cursor()
-        cursor.execute(sql, params)
+        cursor.execute(
+            sql,
+            int(ctx["SourceSystemID"]),
+            int(ctx["TableObjectsSK"]),
+            to_json_text(manifest_doc),
+            int(ctx["PipelineRunLogSK"]),
+        )
         row = cursor.fetchone()
         conn.commit()
         return int(row[0])
@@ -331,73 +285,82 @@ def overwrite_source_data_manifest(
     payload: dict,
 ) -> int:
     """
-    Apply watermark-style fields from payload onto the latest Manifest row
-    for Entity (optional RunId). Replaces former control watermark blob write.
+    Former control watermark overwrite: replace JSONManifest on the latest
+    row for this SourceSystemID + TableObjectsSK whose JSON entity matches.
+    If none exists, INSERT a new slim Manifest row.
     """
-    run_id = payload.get("lastSuccessfulRunId") or payload.get("runId") or payload.get("RunId")
-    watermark = as_utc_datetime(
-        payload.get("lastSuccessfulWatermarkUtc") or payload.get("LastSuccessfulWatermarkUtc")
+    manifest_doc = dict(payload)
+    if "entity" not in manifest_doc:
+        manifest_doc["entity"] = entity
+    if "updatedAtUtc" not in manifest_doc:
+        manifest_doc["updatedAtUtc"] = parse_time_date(get_current_timezone())
+
+    json_text = to_json_text(manifest_doc)
+    run_id = (
+        manifest_doc.get("lastSuccessfulRunId")
+        or manifest_doc.get("runId")
+        or manifest_doc.get("RunId")
     )
-    load_date = payload.get("lastSuccessfulLoadDate") or payload.get("LastSuccessfulLoadDate") or payload.get("load_date")
-    record_count = payload.get("lastSuccessfulRecordCount")
-    if record_count is None:
-        record_count = payload.get("LastSuccessfulRecordCount")
-    parts = payload.get("parts") or payload.get("PartsJson")
-    updated = as_utc_datetime(payload.get("updatedAtUtc") or payload.get("UpdatedAtUtc")) or get_current_timezone()
-    status = payload.get("status") or payload.get("Status") or "complete"
 
-    parts_json = None
-    if isinstance(parts, str):
-        parts_json = parts
-    elif parts is not None:
-        parts_json = to_json_text(parts)
-
-    sql = """
+    update_sql = """
         ;WITH top_row AS (
-            SELECT TOP (1) *
-            FROM landing.SourceDataManifest
-            WHERE SourceSystemID = ?
-              AND TableObjectsSK = ?
-              AND Entity = ?
-              AND (? IS NULL OR RunId = ?)
-            ORDER BY UpdatedAtUtc DESC, SourceDataManifestSK DESC
+            SELECT TOP (1) m.*
+            FROM landing.SourceDataManifest AS m
+            WHERE m.SourceSystemID = ?
+              AND m.TableObjectsSK = ?
+              AND JSON_VALUE(m.JSONManifest, '$.entity') = ?
+              AND (
+                    ? IS NULL
+                 OR JSON_VALUE(m.JSONManifest, '$.runId') = ?
+                 OR JSON_VALUE(m.JSONManifest, '$.lastSuccessfulRunId') = ?
+              )
+            ORDER BY m.SourceDataManifestSK DESC
         )
         UPDATE top_row
         SET
-            LastSuccessfulWatermarkUtc = COALESCE(?, LastSuccessfulWatermarkUtc),
-            LastSuccessfulLoadDate = COALESCE(?, LastSuccessfulLoadDate),
-            LastSuccessfulRunId = COALESCE(?, LastSuccessfulRunId),
-            LastSuccessfulRecordCount = COALESCE(?, LastSuccessfulRecordCount),
-            PartsJson = COALESCE(?, PartsJson),
-            Status = COALESCE(?, Status),
-            UpdatedAtUtc = ?,
-            PipelineRunLogSK = ?
+            JSONManifest = ?,
+            PipelineRunLogSK = ?,
+            PipelineCreatedDate = SYSUTCDATETIME()
         OUTPUT INSERTED.SourceDataManifestSK;
     """
 
     with get_sql_connection(ctx["SQL_SERVER"], ctx["SQL_DATABASE"]) as conn:
         cursor = conn.cursor()
         cursor.execute(
-            sql,
+            update_sql,
             int(ctx["SourceSystemID"]),
             int(ctx["TableObjectsSK"]),
             entity,
             run_id,
             run_id,
-            watermark.replace(tzinfo=None) if watermark else None,
-            load_date,
             run_id,
-            int(record_count) if record_count is not None else None,
-            parts_json,
-            status,
-            updated.replace(tzinfo=None),
+            json_text,
             int(ctx["PipelineRunLogSK"]),
         )
         row = cursor.fetchone()
-        if not row:
-            raise RuntimeError(
-                f"No landing.SourceDataManifest row found for entity={entity!r}, runId={run_id!r}."
+        if row:
+            conn.commit()
+            return int(row[0])
+
+        cursor.execute(
+            """
+            INSERT INTO landing.SourceDataManifest (
+                SourceSystemID,
+                TableObjectsSK,
+                JSONManifest,
+                PipelineRunLogSK,
+                PipelineCreatedDate,
+                PipelineManifestLoaded
             )
+            OUTPUT INSERTED.SourceDataManifestSK
+            VALUES (?, ?, ?, ?, SYSUTCDATETIME(), 0);
+            """,
+            int(ctx["SourceSystemID"]),
+            int(ctx["TableObjectsSK"]),
+            json_text,
+            int(ctx["PipelineRunLogSK"]),
+        )
+        row = cursor.fetchone()
         conn.commit()
         return int(row[0])
 
@@ -1220,8 +1183,7 @@ def netsuite_data_manifest(req: func.HttpRequest) -> func.HttpResponse:
         completed = get_current_timezone()
         parts_for_manifest = load_array + list(parts)
 
-        source_data_manifest_sk = upsert_source_data_manifest(
-            ctx=landing_ctx,
+        manifest_doc = build_manifest_document(
             entity=entity,
             run_id=run_id,
             load_date=loaded,
@@ -1232,6 +1194,10 @@ def netsuite_data_manifest(req: func.HttpRequest) -> func.HttpResponse:
             record_count=records,
             parts=parts_for_manifest,
             status="complete",
+        )
+        source_data_manifest_sk = insert_source_data_manifest(
+            ctx=landing_ctx,
+            manifest_doc=manifest_doc,
         )
 
         return func.HttpResponse(
@@ -1262,7 +1228,7 @@ def netsuite_data_manifest(req: func.HttpRequest) -> func.HttpResponse:
             mimetype="application/json"
         )
 
-# NetSuite Overwrite Manifest (SQL watermark fields; no control blob)
+# NetSuite Overwrite Manifest (writes payload into JSONManifest; no control blob)
 # Required JSON body: entity, payload|blob,
 #   SourceSystemID, TableObjectsSK, PipelineRunLogSK, SQL_SERVER, SQL_DATABASE
 @app.route(route="netsuite/overwrite-manifest", methods=["POST"])
